@@ -100,6 +100,43 @@ td:first-child{padding-left:2px}
 .grid{grid-template-columns:1fr 1fr}
 .wrap{height:65dvh}
 }
+
+#screenToggle{color:var(--accent);border-color:#8fc6c4;background:#eefaf8;font-weight:600}
+#screenToggle[aria-expanded=true]{background:var(--accent);color:white}
+#screen{background:#f7fbfc;padding:14px 18px;border-bottom:1px solid var(--line)}
+#screen select{max-width:100%}
+#screen .row{justify-content:flex-start}
+#rules{display:grid;gap:10px;margin:10px 0}
+.rule{display:grid;grid-template-columns:180px 155px minmax(0,1fr) 38px;gap:8px;align-items:start}
+.rule input{width:130px}
+.rule input:invalid{border-color:#be5460}
+.rule .remove{font-size:19px;padding:2px}
+.rule summary{background:white;border:1px solid #cfd9e2;border-radius:7px;padding:6px 10px;overflow-wrap:anywhere}
+.choices{display:grid;grid-template-columns:repeat(auto-fill,minmax(125px,1fr));max-height:180px;overflow:auto;background:white;padding:6px;border:1px solid var(--line)}
+.choices label{display:flex;align-items:center;gap:6px;padding:5px;cursor:pointer}
+.choices label:hover{background:#eefaf8}
+.choices input{width:16px;height:16px;min-height:0;accent-color:var(--accent)}
+.rule .find{width:100%;margin-top:4px}
+#ruleInfo{padding:10px 18px;color:var(--accent);background:#edf8f6;font-size:13px;overflow-wrap:anywhere}
+#ruleInfo.error{color:#a63339;background:#fff4f4}
+#screen small{display:block;margin-top:10px}
+@media(max-width:800px){
+#screen{padding:12px 10px}
+.rule{grid-template-columns:minmax(0,1fr) minmax(0,1fr) 36px}
+.rule .args{grid-row:2;grid-column:1/-1}
+.rule .remove{grid-column:3;grid-row:1}
+.rule input{width:100px}
+.rule+.rule{border-top:1px solid var(--line);padding-top:10px}
+#screen select{width:100%}
+#screen #combine{width:auto}
+}
+@media(max-width:650px){
+.filters #export{grid-column:auto;font-size:14px}
+.filters #reset{grid-area:5/1}
+.filters #screenToggle{grid-area:4/1}
+}
+
+.rule details{width:100%;min-width:0}
 </style>
 <header><div class="bar">
 <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#0b827f"/><path d="M6 23V16M13 23V10M20 23V14M26 23V6" stroke="#a1fff0" stroke-width="3"/></svg>
@@ -114,9 +151,18 @@ td:first-child{padding-left:2px}
 <input type="search" id="q" aria-label="搜索" placeholder="搜索名称、代码或行业">
 <select id="exch" aria-label="市场"></select><select id="l1" aria-label="一级行业"></select>
 <select id="l2" aria-label="二级行业"></select><select id="l3" aria-label="三级行业"></select>
+<button id="screenToggle" aria-expanded="false" aria-controls="screen">条件选股</button>
 <button id="watch" aria-pressed="false">☆ 自选</button><button id="reset">重置筛选</button>
 <span class="push" id="count"></span><button id="export">导出 CSV</button>
 </div>
+<section id="screen" hidden aria-label="多条件选股">
+<div class="row"><strong>多条件选股</strong><select id="combine" aria-label="数值条件组合"><option value="all">数值条件全部满足</option><option value="any">数值条件任一满足</option></select>
+<button class="push" id="clearRules">清空条件</button></div>
+<div id="rules"></div>
+<div class="row"><button id="addRule">＋ 添加条件</button><button id="collapse">收起条件</button></div>
+<small>分类可多选，同一行任选，不同行须同时满足。先按上方筛选和分类确定范围，再对每项指标独立排名。前 % 从高到低，后 % 从低到高，人数向上取整，边界并列全部保留。缺失值不参与比较和排名。百分数直接填数字，例如 10 表示 10%。</small>
+</section>
+<div id="ruleInfo" role="status" hidden></div>
 <div class="wrap" tabindex="0" aria-label="公司列表">
 <table><thead><tr id="head"></tr></thead><tbody id="body"></tbody></table>
 <div id="empty" hidden></div>
@@ -196,11 +242,139 @@ function stats(){
  $('stats').innerHTML=breadth+(financial?metric(gross,'平均毛利率')+metric(net,'平均净利率')+metric(growth,'平均营收同比'):
  metric(11,'合计市值（人民币）',true)+metric(10,'平均 PE')+metric(18,'Q3 平均营收同比'));
 }
+// Classification rules define the common universe for all numeric comparisons.
+const metrics=[6,7,8,9,10,11,...h1,...q3];
+const groups=[['行情',metrics.slice(0,6)],['2026 中报',h1],['2026 第三季度单季',q3],['分类',positions]];
+const ops={gt:'大于 >',ge:'大于等于 ≥',lt:'小于 <',le:'小于等于 ≤',eq:'等于 =',range:'区间（含两端）',top:'前 %（高值）',bottom:'后 %（低值）'};
+const categories={include:'属于',exclude:'不属于'};
+const unit=i=>signed.includes(i)||rates.includes(i)?'%':i===6?'元':i===10?'倍':'亿元';
+const optionList=entries=>entries.map(([k,v])=>`<option value="${k}">${esc(v)}</option>`).join('');
+const metricOptions=groups.map(([name,keys])=>`<optgroup label="${name}">${optionList(keys.map(i=>[i,label(i)]))}</optgroup>`).join('');
+function setArgs(el){
+ const key=+el.querySelector('.metricKey').value;
+ const op=el.querySelector('.op').value;
+ const box=el.querySelector('.args');
+ if(positions.includes(key)){
+  const choices=[...new Set(rows.map(r=>r[key]).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'zh'));
+  box.innerHTML=`<details><summary>选择分类（可多选）</summary>
+   <input type="search" class="find" aria-label="查找分类" placeholder="查找分类">
+   <div class="choices">${choices.map(c=>`<label><input type="checkbox" value="${esc(c)}">${esc(c)}</label>`).join('')}</div></details>`;
+  return;
+ }
+ const rank=op==='top'||op==='bottom';
+ const previous=box.querySelector('input');
+ const keep=previous&&previous.hasAttribute('max')===rank?previous.value:null;
+ const input=(name)=>`<input type="number" step="any" required aria-label="${name}" placeholder="${name}" ${rank?'min="0" max="100" value="10"':''}>`;
+ box.innerHTML=(op==='range'?input('下限')+' 至 '+input('上限'):input(rank?'百分比':'数值'))+' '+(rank?'%':unit(key));
+ if(keep!==null)box.querySelector('input').value=keep;
+}
+function setMetric(el){
+ const key=+el.querySelector('.metricKey').value;
+ el.querySelector('.args').replaceChildren();
+ el.querySelector('.op').innerHTML=optionList(Object.entries(positions.includes(key)?categories:ops));
+ setArgs(el);
+}
+function addRule(){
+ const el=document.createElement('div');
+ el.className='rule';
+ el.innerHTML=`<select class="metricKey" aria-label="筛选指标">${metricOptions}</select>
+ <select class="op" aria-label="比较方式"></select><div class="args actions"></div>
+ <button class="remove" aria-label="删除条件">×</button>`;
+ $('rules').append(el);
+ el.querySelector('.metricKey').value='8';
+ setMetric(el);
+ el.querySelector('.metricKey').focus();
+ render();
+}
+function togglePanel(open){
+ $('screen').hidden=!open;
+ $('screenToggle').setAttribute('aria-expanded',open);
+ if(open&&!$('rules').children.length)addRule();
+}
+$('screenToggle').onclick=()=>togglePanel($('screen').hidden);
+$('collapse').onclick=()=>togglePanel(false);
+$('addRule').onclick=addRule;
+$('clearRules').onclick=()=>{$('rules').replaceChildren();$('combine').value='all';render()};
+$('combine').onchange=()=>render();
+$('rules').onclick=e=>{
+ if(e.target.matches('.remove')){e.target.closest('.rule').remove();render()}
+};
+$('rules').oninput=e=>{
+ const el=e.target.closest('.rule');
+ if(e.target.matches('.find')){
+  const q=e.target.value.trim().toLowerCase();
+  for(const x of el.querySelectorAll('label'))x.style.display=x.textContent.toLowerCase().includes(q)?'':'none';
+  return;
+ }
+ if(e.target.matches('.metricKey'))setMetric(el);
+ if(e.target.matches('.op')){
+  if(!el.querySelector('details'))setArgs(el);
+ }
+ render();
+};
+let activeKeys=[];
+function screenRows(base){
+ const info=$('ruleInfo'),rules=[...$('rules').children];
+ const numericRules=[],names=[],scope=[],errors=[];
+ activeKeys=[];
+ for(const [index,el] of rules.entries()){
+  const key=+el.querySelector('.metricKey').value,op=el.querySelector('.op').value;
+  const name=label(key);
+  if(positions.includes(key)){
+   const selected=new Set([...el.querySelectorAll('input:checked')].map(x=>x.value));
+   const title=[...selected].join('、');
+   el.querySelector('summary').textContent=title||'选择分类（可多选）';
+   if(!selected.size)continue;
+   base=base.filter(r=>selected.has(r[key])===(op==='include'));
+   scope.push(name+categories[op]+title);
+  }else{
+   const inputs=[...el.querySelectorAll('input')];
+   if(inputs.every(x=>!x.value&&!x.validity.badInput))continue;
+   const [a,b]=inputs.map(x=>x.valueAsNumber);
+   const rank=op==='top'||op==='bottom';
+   if(inputs.some(x=>!x.validity.valid)||rank&&a<=0||op==='range'&&a>b){
+    errors.push('第 '+(index+1)+' 条'+(rank?'请输入大于 0 且不超过 100 的百分比':op==='range'?'请填写完整区间，下限不能高于上限':'请输入有效数值'));
+    continue;
+   }
+   numericRules.push({key,op,a,b});
+  }
+  activeKeys.push(key);
+ }
+ const tests=numericRules.map(({key,op,a,b})=>{
+  const suffix=unit(key),name=label(key);
+  if(op==='top'||op==='bottom'){
+   const desc=op==='top';
+   const vals=base.map(r=>r[key]).filter(Number.isFinite).sort((x,y)=>desc?y-x:x-y);
+   const count=vals.length*a/100;
+   const cut=vals[Math.max(1,Math.ceil(count-Number.EPSILON*count))-1];
+   names.push(name+(desc?'前':'后')+a+'%（'+(vals.length?(desc?'≥':'≤')+cut+suffix+'，有效 '+vals.length+' 家':'无有效值')+'）');
+   return r=>Number.isFinite(r[key])&&(desc?r[key]>=cut:r[key]<=cut);
+  }
+  const compare={gt:x=>x>a,ge:x=>x>=a,lt:x=>x<a,le:x=>x<=a,eq:x=>x===a,range:x=>x>=a&&x<=b};
+  names.push(name+' '+(op==='range'?a+' 至 '+b:ops[op].split(' ')[1]+' '+a)+suffix);
+  return r=>Number.isFinite(r[key])&&compare[op](r[key]);
+ });
+ const all=$('combine').value==='all';
+ const result=errors.length?[]:!tests.length?base:base.filter(r=>all?tests.every(test=>test(r)):tests.some(test=>test(r)));
+ const n=activeKeys.length;
+ $('screenToggle').textContent='条件选股'+(n?' · '+n:'');
+ info.hidden=!n&&!errors.length;
+ info.classList.toggle('error',!!errors.length);
+ info.textContent=errors.length?errors.join('；'):[...scope,names.join(all?' 且 ':' 或 '),'范围 '+base.length+' 家 → 命中 '+result.length+' 家'].filter(Boolean).join(' · ');
+ return result;
+}
+function currentColumns(){
+ const cols=views[view];
+ return [2,...new Set([...activeKeys,...cols.slice(1)])];
+}
+
 function render(reset=true){
  if(reset){page=1;wrap.scrollTop=0}
  const q=$('q').value.trim().toLowerCase();
  const filters=fields.map(id=>$(id).value);
  filtered=rows.filter(r=>(!only||stars.has(r[1]))&&search.get(r).includes(q)&&filters.every((v,i)=>!v||r[positions[i]]===v));
+ filtered=screenRows(filtered);
+ if(!currentColumns().includes(sort)){sort=8;dir=-1}
  filtered.sort((a,b)=>{
   const x=a[sort],y=b[sort];
   if(x==null||y==null)return Number(x==null)-Number(y==null);
@@ -211,7 +385,7 @@ function render(reset=true){
  $('watch').setAttribute('aria-pressed',only);
  $('count').textContent=filtered.length+' 家';
  $('export').disabled=!filtered.length;
- const cols=views[view],pages=Math.max(1,Math.ceil(filtered.length/size));
+ const cols=currentColumns(),pages=Math.max(1,Math.ceil(filtered.length/size));
  page=Math.min(page,pages);
  $('head').innerHTML=cols.map(i=>`<th ${sort===i?'aria-sort="'+(dir===1?'ascending':'descending')+'"':''}><button data-sort="${i}">${i===2?'公司 / 代码':label(i)} ${i===sort?(dir===1?'↑':'↓'):'↕'}</button></th>`).join('');
  $('body').innerHTML=filtered.slice((page-1)*size,page*size).map(r=>{
@@ -235,7 +409,7 @@ $('tabs').onclick=e=>{
  if(!e.target.matches('button'))return;
  view=e.target.textContent;
  for(const b of $('tabs').children)b.setAttribute('aria-pressed',b===e.target);
- if(!views[view].includes(sort)){sort=8;dir=-1}
+ if(!currentColumns().includes(sort)){sort=8;dir=-1}
  wrap.scrollLeft=0;render();
 };
 $('pager').onclick=e=>{
@@ -268,9 +442,9 @@ $('body').onclick=e=>{
 fields.forEach((id,i)=>$(id).onchange=()=>{cascade(i+1);render()});
 $('q').oninput=()=>render();
 $('watch').onclick=()=>{only=!only;render()};
-$('reset').onclick=()=>{only=false;$('q').value='';cascade(0);render()};
+$('reset').onclick=()=>{only=false;$('q').value='';$('rules').replaceChildren();$('combine').value='all';togglePanel(false);cascade(0);render()};
 $('export').onclick=()=>{
- const keys=[1,...views[view]];
+ const keys=[1,...currentColumns()];
  const csv=v=>'"'+String(v??'').replace(/^([\s]*[=+@-])/,typeof v==='string'?"'$1":'$1').replaceAll('"','""')+'"';
  const lines=[keys.map(i=>label(i)+([...signed,...rates].includes(i)?'(%)':h1.includes(i)||q3.includes(i)?'(亿元)':'')).join(','),
  ...filtered.map(r=>keys.map(i=>csv(r[i])).join(','))];
